@@ -1,0 +1,445 @@
+mod config;
+mod files;
+mod layers;
+mod profile;
+mod toolchain;
+
+use std::{
+    collections::BTreeSet,
+    env,
+    path::{Path, PathBuf},
+    process::{self, Command},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Parser, Subcommand};
+use config::{CommandSpec, Component, Configuration, Profile};
+use layers::Layers;
+use profile::{DotfilesProfile, valid_name};
+use toolchain::Asdf;
+
+fn main() {
+    if let Err(error) = Options::read().and_then(run) {
+        eprintln!("kornik: {error:#}");
+        process::exit(1);
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    version,
+    about = "Personal dotfiles manager",
+    after_help = "Configuration discovery searches the current directory and its parents, then ~/.dotfiles."
+)]
+struct Options {
+    /// Use kornik.toml from this dotfiles checkout
+    #[arg(
+        long,
+        global = true,
+        conflicts_with = "config",
+        value_name = "DIRECTORY"
+    )]
+    repo: Option<PathBuf>,
+    /// Read this configuration file
+    #[arg(long, global = true, value_name = "FILE")]
+    config: Option<PathBuf>,
+    /// Select a component. Repeat to select more than one
+    #[arg(
+        long = "component",
+        global = true,
+        value_name = "NAME",
+        conflicts_with = "all"
+    )]
+    components: Vec<String>,
+    /// Select all available components
+    #[arg(long, global = true)]
+    all: bool,
+    #[command(subcommand)]
+    action: Action,
+}
+
+impl Options {
+    fn read() -> Result<Self> {
+        let arguments: Vec<_> = env::args_os().collect();
+        let options = Self::parse_from(&arguments);
+        // Clap resolves global values at the innermost command. Do not silently
+        // select one checkout when a locator was supplied on both sides of it.
+        let locations = arguments.iter().skip(1).filter(|argument| {
+            let argument = argument.as_encoded_bytes();
+            argument == b"--repo"
+                || argument.starts_with(b"--repo=")
+                || argument == b"--config"
+                || argument.starts_with(b"--config=")
+        });
+        ensure!(
+            locations.take(2).count() < 2,
+            "choose one of --repo or --config, once"
+        );
+        Ok(options)
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum Action {
+    /// Show the selected profile and last applied Homebrew revision
+    Profile,
+    #[command(flatten)]
+    Manage(Operation),
+}
+
+#[derive(Debug, Subcommand)]
+enum Operation {
+    /// Inspect the selected components without changing destinations
+    Plan,
+    /// Configure explicitly selected components
+    Apply,
+    /// Fast-forward clean Git sources for explicitly selected components
+    Sync,
+    /// Refresh dependencies for explicitly selected components
+    Upgrade,
+}
+
+fn run(options: Options) -> Result<()> {
+    let config_path = match (options.repo, options.config) {
+        (Some(repo), None) => repo.join("kornik.toml"),
+        (None, Some(path)) => path,
+        (None, None) => default_configuration()?,
+        (Some(_), Some(_)) => bail!("choose one of --repo or --config"),
+    };
+    let source_name = config_path
+        .file_name()
+        .context("configuration must be a file")?;
+    let root = config_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .canonicalize()
+        .with_context(|| format!("locate configuration root for {}", config_path.display()))?;
+    let root = root.as_path();
+    let config_file = root.join(source_name);
+    let mut config = Configuration::read(&config_file)?;
+
+    let operation = match options.action {
+        Action::Profile => {
+            ensure!(
+                !options.all && options.components.is_empty(),
+                "profile does not take component flags"
+            );
+            return profile_report(root, config.profile.as_ref(), "status");
+        }
+        Action::Manage(operation) => operation,
+    };
+    ensure!(
+        matches!(operation, Operation::Plan) || options.all || !options.components.is_empty(),
+        "choose --all or --component"
+    );
+    let names = options.components.into_iter().collect();
+    let layers = Layers::read(root, std::mem::take(&mut config.profiles))?;
+    let mut selected_profile = None;
+    if !layers.is_empty() {
+        selected_profile = profile_name(root, config.profile.as_ref(), true)?;
+        layers.apply(
+            selected_profile
+                .as_deref()
+                .context("resolve profile layers")?,
+            &mut config.components,
+        )?;
+        config.validate()?;
+    }
+
+    let components = config.select(&names)?;
+    let needs_profile = components
+        .iter()
+        .any(|component| component.requires_profile);
+    if needs_profile
+        && matches!(operation, Operation::Apply | Operation::Upgrade)
+        && matches!(config.profile, Some(Profile::Dotfiles))
+    {
+        DotfilesProfile::read(root)?;
+    }
+    let home = || -> Result<PathBuf> {
+        let path = env::var_os("HOME")
+            .map(PathBuf::from)
+            .context("HOME is unset")?;
+        let home = path
+            .canonicalize()
+            .with_context(|| format!("resolve HOME {}", path.display()))?;
+        ensure!(home.is_dir(), "HOME must be a directory");
+        Ok(home)
+    };
+    match operation {
+        Operation::Plan => {
+            if needs_profile || selected_profile.is_some() {
+                profile_report(root, config.profile.as_ref(), "plan")?;
+            }
+            let plans = files::inspect(&components, root, &home()?)?;
+            for (component, plan) in components.iter().zip(plans) {
+                println!("{}", component.name);
+                describe_commands("prepare", &component.prepare);
+                plan.describe();
+                for tool in &component.tools {
+                    println!("  asdf install {} {}", tool.name, tool.version);
+                }
+                describe_commands("apply", &component.apply);
+            }
+        }
+        Operation::Apply => {
+            let home = home()?;
+            // Inspect every selected component before running the first mutating command.
+            let mut plans = files::inspect(&components, root, &home)?;
+            let mut asdf = Asdf::inspect(root, &components)?;
+            let profile = if selected_profile.is_some() {
+                selected_profile
+            } else {
+                profile_name(root, config.profile.as_ref(), needs_profile)?
+            };
+            for (index, component) in components.iter().enumerate() {
+                run_commands(
+                    root,
+                    component,
+                    "prepare",
+                    &component.prepare,
+                    profile.as_deref(),
+                )?;
+                if !component.prepare.is_empty() {
+                    plans = files::inspect(&components, root, &home)?;
+                }
+                plans
+                    .get(index)
+                    .context("missing component file plan")?
+                    .apply(root, &home)?;
+                if let Some(asdf) = &mut asdf {
+                    asdf.install(root, &component.tools)?;
+                }
+                run_commands(
+                    root,
+                    component,
+                    "apply",
+                    &component.apply,
+                    profile.as_deref(),
+                )?;
+            }
+        }
+        Operation::Sync => sync(root, &components, config.profile.as_ref())?,
+        Operation::Upgrade => {
+            let mut asdf = Asdf::inspect(root, &components)?;
+            let profile = if selected_profile.is_some() {
+                selected_profile
+            } else {
+                profile_name(root, config.profile.as_ref(), needs_profile)?
+            };
+            for component in components {
+                if let Some(asdf) = &mut asdf {
+                    asdf.install(root, &component.tools)?;
+                }
+                run_commands(
+                    root,
+                    component,
+                    "upgrade",
+                    &component.upgrade,
+                    profile.as_deref(),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn default_configuration() -> Result<PathBuf> {
+    let current = env::current_dir().context("resolve working directory")?;
+    for directory in current.ancestors() {
+        let candidate = directory.join("kornik.toml");
+        match candidate.symlink_metadata() {
+            Ok(_) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", candidate.display()));
+            }
+        }
+    }
+    if let Some(home) = env::var_os("HOME") {
+        let candidate = PathBuf::from(home).join(".dotfiles/kornik.toml");
+        match candidate.symlink_metadata() {
+            Ok(_) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", candidate.display()));
+            }
+        }
+    }
+    bail!("no kornik.toml found; use --repo DIRECTORY or --config FILE");
+}
+
+fn configured_command(root: &Path, command: &CommandSpec) -> Command {
+    let program = Path::new(&command.program);
+    let executable = if program.components().count() > 1 {
+        root.join(program)
+    } else {
+        program.to_owned()
+    };
+    let mut child = Command::new(executable);
+    child.current_dir(root).args(&command.arguments);
+    child
+}
+
+fn profile_report(root: &Path, profile: Option<&Profile>, action: &str) -> Result<()> {
+    let profile = profile.context("no profile command is configured")?;
+    let command = match profile {
+        Profile::Dotfiles => return DotfilesProfile::read(root)?.describe(action == "status"),
+        Profile::Command(command) => command,
+    };
+    let status = configured_command(root, command)
+        .arg(action)
+        .status()
+        .with_context(|| format!("run profile {action}"))?;
+    ensure!(status.success(), "profile {action} exited with {status}");
+    Ok(())
+}
+
+fn profile_name(root: &Path, profile: Option<&Profile>, required: bool) -> Result<Option<String>> {
+    if !required {
+        return Ok(None);
+    }
+    let profile = profile.context("a selected component requires a profile command")?;
+    let command = match profile {
+        Profile::Dotfiles => return DotfilesProfile::registered_name(root).map(Some),
+        Profile::Command(command) => command,
+    };
+    let output = configured_command(root, command)
+        .output()
+        .context("resolve workstation profile")?;
+    ensure!(
+        output.status.success(),
+        "resolve workstation profile: {}",
+        String::from_utf8_lossy(&output.stderr).trim_end()
+    );
+    let name = String::from_utf8(output.stdout).context("decode profile name")?;
+    let name = name.trim_end_matches(['\n', '\r']);
+    ensure!(valid_name(name), "profile command returned an invalid name");
+    Ok(Some(name.to_owned()))
+}
+
+fn describe_commands(label: &str, commands: &[CommandSpec]) {
+    for command in commands {
+        println!("  {label} {} {:?}", command.program, command.arguments);
+    }
+}
+
+fn run_commands(
+    root: &Path,
+    component: &Component,
+    label: &str,
+    commands: &[CommandSpec],
+    profile: Option<&str>,
+) -> Result<()> {
+    for command in commands {
+        let mut child = configured_command(root, command);
+        if let Some(profile) = profile {
+            child.env("DOTFILES_PROFILE", profile);
+        }
+        println!("{}: {label} {}", component.name, command.program);
+        let status = child
+            .status()
+            .with_context(|| format!("{}: {label} {}", component.name, command.program))?;
+        ensure!(
+            status.success(),
+            "{}: {label} {} exited with {status}",
+            component.name,
+            command.program
+        );
+    }
+    Ok(())
+}
+
+fn sync(root: &Path, components: &[&Component], profile: Option<&Profile>) -> Result<()> {
+    let mut paths: Vec<_> = components
+        .iter()
+        .flat_map(|component| component.sources.iter().map(|path| root.join(path)))
+        .collect();
+    if components
+        .iter()
+        .any(|component| component.sync_profile_registry)
+    {
+        ensure!(
+            matches!(profile, Some(Profile::Dotfiles)),
+            "sync_profile_registry requires profile.kind = \"dotfiles\""
+        );
+        paths.push(DotfilesProfile::registry(root)?);
+    }
+
+    let mut sources = BTreeSet::new();
+    for path in paths {
+        let source = path
+            .canonicalize()
+            .with_context(|| format!("locate Git source {}", path.display()))?;
+        let worktree = git_output(&source, &["rev-parse", "--show-toplevel"])?;
+        let worktree = String::from_utf8(worktree).context("decode worktree root")?;
+        ensure!(
+            Path::new(worktree.trim_end_matches('\n')).canonicalize()? == source,
+            "source points inside another Git worktree: {}",
+            source.display()
+        );
+        git_output(&source, &["rev-parse", "--verify", "@{upstream}"])?;
+        sources.insert(source);
+    }
+    for source in &sources {
+        ensure_clean(source)?;
+    }
+    for source in sources {
+        ensure_clean(&source)?;
+        let status = git(&source)
+            .args([
+                "pull",
+                "--ff-only",
+                "--no-rebase",
+                "--no-autostash",
+                "--no-recurse-submodules",
+            ])
+            .status()
+            .with_context(|| format!("fast-forward {}", source.display()))?;
+        ensure!(
+            status.success(),
+            "could not fast-forward {} ({status})",
+            source.display()
+        );
+    }
+    Ok(())
+}
+
+fn ensure_clean(source: &Path) -> Result<()> {
+    let git_status = git_output(
+        source,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    ensure!(
+        git_status.is_empty(),
+        "Git source has local changes: {}",
+        source.display()
+    );
+    Ok(())
+}
+
+fn git(source: &Path) -> Command {
+    let mut git = Command::new("git");
+    git.current_dir(source).env("GIT_OPTIONAL_LOCKS", "0");
+    git
+}
+
+fn git_output(source: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
+    let output = git(source)
+        .args(arguments)
+        .output()
+        .with_context(|| format!("run Git in {}", source.display()))?;
+    ensure!(
+        output.status.success(),
+        "Git in {}: {}",
+        source.display(),
+        String::from_utf8_lossy(&output.stderr).trim_end()
+    );
+    Ok(output.stdout)
+}

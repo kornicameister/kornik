@@ -1,0 +1,118 @@
+name: Kornik
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: [v*]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned Rust development toolchain
+        run: |
+          command -v asdf >/dev/null || brew install asdf
+          asdf plugin add rust https://github.com/code-lever/asdf-rust.git
+          asdf install rust
+          asdf exec rustc --version
+      - name: Check formatting and lint
+        run: |
+          asdf exec cargo fmt --check
+          asdf exec cargo clippy --locked --all-targets -- -D warnings
+      - name: Build and verify the native binary
+        run: |
+          asdf exec cargo test --locked
+          asdf exec cargo build --locked --release --target "$TARGET"
+          binary="$PWD/target/$TARGET/release/kornik"
+          bash tests/manager.sh "$binary"
+          bash tests/layers.sh "$binary"
+          bash tests/native_profile.sh "$binary"
+          bash tests/tools.sh "$binary"
+          bash tests/bootstrap.sh "$PWD/install.sh" "$binary"
+          bash tests/formula.sh "$PWD/scripts/generate-formula.sh"
+      - name: Prepare the release artifacts
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          binary="$PWD/target/$TARGET/release/kornik"
+          if [[ "$REF_TYPE" == tag ]]; then
+            [[ "$("$binary" --version)" == "kornik ${GITHUB_REF_NAME#v}" ]]
+          fi
+          mkdir dist
+          cp "$binary" "dist/kornik-$TARGET"
+          cd dist
+          shasum -a 256 "kornik-$TARGET" > "kornik-$TARGET.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kornik-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: github.repository == 'kornicameister/kornik' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: macos
+    runs-on: ubuntu-latest
+    concurrency:
+      group: kornik-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kornik-*
+          path: dist
+          merge-multiple: true
+      - name: Verify and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          formula="$RUNNER_TEMP/kornik.rb"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release download "$GITHUB_REF_NAME" --dir published --pattern 'kornik-*'
+            bash scripts/generate-formula.sh "$GITHUB_REF_NAME" published > "$formula"
+            ruby -c "$formula"
+          else
+            bash scripts/generate-formula.sh "$GITHUB_REF_NAME" dist > "$formula"
+            ruby -c "$formula"
+            gh release create "$GITHUB_REF_NAME" dist/* install.sh --verify-tag --generate-notes
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: tap
+      - name: Update the tap formula
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          cd tap
+          formula=Formula/kornik.rb
+          version="${GITHUB_REF_NAME#v}"
+          if [[ -f "$formula" ]]; then
+            previous="$(awk -F '"' '/^  version / { print $2 }' "$formula")"
+            if [[ "$previous" != "$version" && "$(printf '%s\n%s\n' "$previous" "$version" | sort -V | tail -n 1)" == "$previous" ]]; then
+              echo "The tap already tracks newer version $previous."
+              exit 0
+            fi
+          fi
+          mkdir -p Formula
+          cp "$RUNNER_TEMP/kornik.rb" "$formula"
+          git add -- "$formula"
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "build(homebrew): update Kornik to $version"
+          git push origin "HEAD:$DEFAULT_BRANCH"
