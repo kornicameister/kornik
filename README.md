@@ -1,0 +1,2 @@
+# kornik
+Personal dotfiles manager
