@@ -1,0 +1,165 @@
+name: Kornik
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: [v*]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag to promote to the Homebrew tap
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    if: github.event_name != 'workflow_dispatch'
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            architecture: arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            architecture: x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCHITECTURE: ${{ matrix.architecture }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust development toolchain
+        run: |
+          command -v asdf >/dev/null || brew install asdf
+          asdf plugin add rust https://github.com/code-lever/asdf-rust.git
+          asdf install rust
+          asdf exec rustc --version
+      - name: Check formatting and lint
+        run: |
+          asdf exec cargo fmt --check
+          asdf exec cargo clippy --locked --all-targets -- -D warnings
+      - name: Build and verify the native binary
+        run: |
+          TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
+          export TMPDIR
+          asdf exec cargo test --locked
+          asdf exec cargo build --locked --release --target "$TARGET"
+          binary="$PWD/target/$TARGET/release/kornik"
+          [[ "$(uname -m)" == "$ARCHITECTURE" ]]
+          [[ "$(lipo -archs "$binary")" == "$ARCHITECTURE" ]]
+          bash tests/manager.sh "$binary"
+          bash tests/layers.sh "$binary"
+          bash tests/native_profile.sh "$binary"
+          bash tests/tools.sh "$binary"
+          bash tests/git_sources.sh "$binary"
+          bash tests/component_sources.sh "$binary"
+          bash tests/terminal.sh "$binary"
+          bash tests/bootstrap.sh "$PWD/install.sh" "$binary"
+          bash tests/formula.sh "$PWD/scripts/generate-formula.sh"
+      - name: Install and test the tap formula on the isolated macOS runner
+        run: |
+          bash tests/homebrew.sh "$PWD/scripts/generate-formula.sh" "$PWD/target/$TARGET/release/kornik"
+      - name: Prepare the release artifacts
+        if: github.ref_type == 'tag'
+        run: |
+          binary="$PWD/target/$TARGET/release/kornik"
+          [[ "$("$binary" --version)" == "kornik ${GITHUB_REF_NAME#v}" ]]
+          mkdir dist
+          cp "$binary" "dist/kornik-$TARGET"
+          cd dist
+          shasum -a 256 "kornik-$TARGET" > "kornik-$TARGET.sha256"
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag'
+        with:
+          name: kornik-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  tap-version:
+    name: Tap version
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Compare the proposed tap formula with current main
+        run: |
+          formula=Formula/kornik.rb
+          if git diff --quiet HEAD^1 HEAD -- "$formula"; then
+            exit 0
+          fi
+          git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          previous="$RUNNER_TEMP/main.rb"
+          if git cat-file -e "origin/main:$formula" 2>/dev/null; then
+            git show "origin/main:$formula" > "$previous"
+          fi
+          bash scripts/check-tap-version.sh "$previous" "$formula"
+
+  distribution-tests:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify release and promotion retry behavior
+        run: bash tests/distribution.sh
+
+  release:
+    if: github.repository == 'kornicameister/kornik' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, distribution-tests]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: kornik-release-${{ github.ref_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate the tag against main and Cargo.toml
+        run: bash scripts/validate-release-tag.sh "$GITHUB_REF_NAME" HEAD
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kornik-*
+          path: dist
+          merge-multiple: true
+      - name: Verify and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp install.sh dist/
+          bash scripts/release-assets.sh publish "$GITHUB_REF_NAME" dist
+
+  promote:
+    if: >-
+      !cancelled() && github.repository == 'kornicameister/kornik' &&
+      (needs.release.result == 'success' ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    needs: release
+    runs-on: ubuntu-latest
+    concurrency:
+      group: kornik-tap-${{ inputs.tag || github.ref_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Open or reuse the formula pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: bash scripts/promote-tap.sh "$TAG"
