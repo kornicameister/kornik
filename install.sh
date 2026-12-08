@@ -31,7 +31,7 @@ curl -fsSL --proto '=https' --proto-redir '=https' --output "$temporary/$asset" 
     fail "Could not download $asset for v$version."
 curl -fsSL --proto '=https' --proto-redir '=https' --output "$temporary/$asset.sha256" -- "$base_url/$asset.sha256" ||
     fail "Could not download the checksum for $asset."
-expected="$(awk -v asset="$asset" 'NR == 1 && NF == 2 && $2 == asset { print $1 }' "$temporary/$asset.sha256")"
+expected="$(awk -v asset="$asset" 'NR == 1 && NF == 2 && $2 == asset {digest = $1} END {if (NR == 1) print digest}' "$temporary/$asset.sha256")"
 [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || fail "Invalid checksum manifest for $asset."
 actual="$(shasum -a 256 < "$temporary/$asset" | cut -d ' ' -f 1)"
 [[ "$actual" == "$expected" ]] || fail "Checksum verification failed for $asset."

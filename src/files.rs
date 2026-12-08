@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::config::Component;
+use crate::{config::Component, source::ComponentSource};
 
 #[derive(Debug, Default)]
 pub(crate) struct FilePlan {
@@ -28,12 +28,15 @@ struct LinkRequest {
     source: PathBuf,
     owner: usize,
     optional: bool,
+    deferred: bool,
 }
 
 pub(crate) fn inspect(
     components: &[&Component],
     root: &Path,
     home: &Path,
+    source_roots: &BTreeMap<String, PathBuf>,
+    defer_managed: bool,
 ) -> Result<Vec<FilePlan>> {
     let mut desired_links = BTreeMap::new();
     let mut directories = BTreeMap::new();
@@ -49,13 +52,28 @@ pub(crate) fn inspect(
                 target.display()
             );
         }
+        let source_base = source_roots
+            .get(&component.name)
+            .map_or(root, PathBuf::as_path);
+        let defer = defer_managed
+            && matches!(
+                component.source,
+                Some(ComponentSource::Git { .. } | ComponentSource::Https { .. })
+            );
         for link in &component.links {
-            let source = under(root, &link.source, true)?;
+            let source = under(source_base, &link.source, true)?;
             let target = under(home, &link.target, false)?;
-            add_link(&mut desired_links, target, source, owner, link.optional)?;
+            add_link(
+                &mut desired_links,
+                target,
+                source,
+                owner,
+                link.optional,
+                defer,
+            )?;
         }
         for group in &component.link_children {
-            let source = under(root, &group.source, true)?;
+            let source = under(source_base, &group.source, true)?;
             let target = under(home, &group.target, true)?;
             let Some(entries) = list_directory(&source)? else {
                 ensure!(
@@ -74,6 +92,7 @@ pub(crate) fn inspect(
                         target.join(name),
                         entry.path(),
                         owner,
+                        false,
                         false,
                     )?;
                 }
@@ -107,7 +126,7 @@ pub(crate) fn inspect(
             }
             None => (false, None),
         };
-        if !exists(&link.source)? {
+        if !link.deferred && !exists(&link.source)? {
             ensure!(
                 link.optional,
                 "link source does not exist: {}",
@@ -270,6 +289,7 @@ fn add_link(
     source: PathBuf,
     owner: usize,
     optional: bool,
+    deferred: bool,
 ) -> Result<()> {
     ensure!(
         links
@@ -278,7 +298,8 @@ fn add_link(
                 LinkRequest {
                     source,
                     owner,
-                    optional
+                    optional,
+                    deferred,
                 }
             )
             .is_none(),
@@ -288,7 +309,7 @@ fn add_link(
     Ok(())
 }
 
-fn under(base: &Path, path: &Path, allow_base: bool) -> Result<PathBuf> {
+pub(crate) fn under(base: &Path, path: &Path, allow_base: bool) -> Result<PathBuf> {
     let mut result = base.to_owned();
     for component in path.components() {
         match component {

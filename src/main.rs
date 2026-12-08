@@ -1,11 +1,14 @@
 mod config;
 mod files;
+mod git_sources;
 mod layers;
 mod profile;
+mod source;
+mod terminal;
 mod toolchain;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
     path::{Path, PathBuf},
     process::{self, Command},
@@ -14,13 +17,17 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use config::{CommandSpec, Component, Configuration, Profile};
+use git_sources::GitSources;
 use layers::Layers;
 use profile::{DotfilesProfile, valid_name};
+use source::FileSources;
+use terminal::Terminal;
 use toolchain::Asdf;
 
 fn main() {
-    if let Err(error) = Options::read().and_then(run) {
-        eprintln!("kornik: {error:#}");
+    let terminal = Terminal::detect();
+    if let Err(error) = Options::read().and_then(|options| run(options, terminal)) {
+        terminal.error(&error);
         process::exit(1);
     }
 }
@@ -93,13 +100,15 @@ enum Operation {
     Plan,
     /// Configure explicitly selected components
     Apply,
-    /// Fast-forward clean Git sources for explicitly selected components
+    /// Fetch managed candidates and fast-forward legacy Git sources
     Sync,
     /// Refresh dependencies for explicitly selected components
     Upgrade,
+    /// Claim existing clean Git checkouts that match the lockfile
+    Adopt,
 }
 
-fn run(options: Options) -> Result<()> {
+fn run(options: Options, terminal: Terminal) -> Result<()> {
     let config_path = match (options.repo, options.config) {
         (Some(repo), None) => repo.join("kornik.toml"),
         (None, Some(path)) => path,
@@ -167,60 +176,166 @@ fn run(options: Options) -> Result<()> {
         ensure!(home.is_dir(), "HOME must be a directory");
         Ok(home)
     };
+    let source_home = components
+        .iter()
+        .any(|component| component.source.is_some())
+        .then(home)
+        .transpose()?;
+    let file_sources = source_home
+        .as_ref()
+        .map(|home| FileSources::resolve(&components, root, home));
+    let mut locations = file_sources
+        .as_ref()
+        .map(FileSources::locations)
+        .unwrap_or_default();
+    let git_configs: BTreeMap<_, _> = config
+        .components
+        .iter()
+        .filter_map(|component| {
+            component
+                .git_definition()
+                .map(|source| (component.name.clone(), source))
+        })
+        .collect();
+    let managed = components
+        .iter()
+        .any(|component| component.git_source().is_some())
+        .then(|| {
+            GitSources::resolve(
+                &git_configs,
+                root,
+                source_home.as_deref().context("resolve Git source home")?,
+            )
+        })
+        .transpose()?;
+    if let Some(sources) = &managed {
+        locations.extend(sources.checkouts.clone());
+    }
+    let checkouts = &locations;
+    let verify = |component: &Component, checkout: &Path| {
+        run_commands(
+            root,
+            component,
+            "verify",
+            &component.verify,
+            None,
+            Some(checkout),
+        )
+    };
     match operation {
         Operation::Plan => {
+            if let Some(sources) = &file_sources {
+                sources.inspect(true)?;
+            }
             if needs_profile || selected_profile.is_some() {
                 profile_report(root, config.profile.as_ref(), "plan")?;
             }
-            let plans = files::inspect(&components, root, &home()?)?;
+            if let Some(sources) = &managed {
+                sources.plan(&components)?;
+            }
+            let plans = files::inspect(&components, root, &home()?, checkouts, true)?;
             for (component, plan) in components.iter().zip(plans) {
-                println!("{}", component.name);
+                terminal.heading(&component.name);
                 describe_commands("prepare", &component.prepare);
                 plan.describe();
                 for tool in &component.tools {
                     println!("  asdf install {} {}", tool.name, tool.version);
                 }
+                describe_commands("verify", &component.verify);
                 describe_commands("apply", &component.apply);
             }
         }
         Operation::Apply => {
             let home = home()?;
+            if let Some(sources) = &file_sources {
+                sources.inspect(false)?;
+            }
             // Inspect every selected component before running the first mutating command.
-            let mut plans = files::inspect(&components, root, &home)?;
+            files::inspect(&components, root, &home, checkouts, true)?;
             let mut asdf = Asdf::inspect(root, &components)?;
             let profile = if selected_profile.is_some() {
                 selected_profile
             } else {
                 profile_name(root, config.profile.as_ref(), needs_profile)?
             };
-            for (index, component) in components.iter().enumerate() {
-                run_commands(
-                    root,
-                    component,
-                    "prepare",
-                    &component.prepare,
-                    profile.as_deref(),
-                )?;
-                if !component.prepare.is_empty() {
-                    plans = files::inspect(&components, root, &home)?;
-                }
-                plans
-                    .get(index)
-                    .context("missing component file plan")?
-                    .apply(root, &home)?;
-                if let Some(asdf) = &mut asdf {
-                    asdf.install(root, &component.tools)?;
-                }
-                run_commands(
-                    root,
-                    component,
-                    "apply",
-                    &component.apply,
-                    profile.as_deref(),
-                )?;
+            let session = managed
+                .as_ref()
+                .map(|sources| sources.open(&components, false, true))
+                .transpose()?
+                .flatten();
+            let has_source_step = file_sources.is_some() || session.is_some();
+            let mut progress =
+                terminal.progress("Apply", components.len() + usize::from(has_source_step));
+            if has_source_step {
+                progress.step("Prepare sources", || {
+                    if let Some(sources) = &file_sources {
+                        sources.fetch()?;
+                    }
+                    if let Some(sources) = &session {
+                        sources.apply(&components, verify)?;
+                    }
+                    Ok(())
+                })?;
             }
+            let mut plans = files::inspect(&components, root, &home, checkouts, false)?;
+            for (index, component) in components.iter().enumerate() {
+                progress.step(&component.name, || {
+                    let checkout = component
+                        .git_source()
+                        .and_then(|name| checkouts.get(name))
+                        .map(PathBuf::as_path);
+                    run_commands(
+                        root,
+                        component,
+                        "prepare",
+                        &component.prepare,
+                        profile.as_deref(),
+                        checkout,
+                    )?;
+                    if !component.prepare.is_empty() {
+                        plans = files::inspect(&components, root, &home, checkouts, false)?;
+                    }
+                    plans
+                        .get(index)
+                        .context("missing component file plan")?
+                        .apply(root, &home)?;
+                    if let Some(asdf) = &mut asdf {
+                        asdf.install(root, &component.tools)?;
+                    }
+                    run_commands(
+                        root,
+                        component,
+                        "apply",
+                        &component.apply,
+                        profile.as_deref(),
+                        checkout,
+                    )?;
+                    Ok(())
+                })?;
+            }
+            progress.finish();
         }
-        Operation::Sync => sync(root, &components, config.profile.as_ref())?,
+        Operation::Sync => {
+            let legacy = components
+                .iter()
+                .any(|component| !component.sources.is_empty() || component.sync_profile_registry);
+            let mut progress =
+                terminal.progress("Sync", usize::from(managed.is_some()) + usize::from(legacy));
+            if let Some(sources) = &managed {
+                progress.step("Fetch managed candidates", || {
+                    if let Some(session) = sources.open(&components, false, false)? {
+                        session.sync(&components)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            if legacy {
+                progress.step("Fast-forward configured checkouts", || {
+                    sync(root, &components, config.profile.as_ref())
+                })?;
+            }
+            progress.finish();
+        }
         Operation::Upgrade => {
             let mut asdf = Asdf::inspect(root, &components)?;
             let profile = if selected_profile.is_some() {
@@ -228,18 +343,66 @@ fn run(options: Options) -> Result<()> {
             } else {
                 profile_name(root, config.profile.as_ref(), needs_profile)?
             };
-            for component in components {
-                if let Some(asdf) = &mut asdf {
-                    asdf.install(root, &component.tools)?;
-                }
-                run_commands(
-                    root,
-                    component,
-                    "upgrade",
-                    &component.upgrade,
-                    profile.as_deref(),
-                )?;
+            let unmanaged = components
+                .iter()
+                .filter(|component| component.git_source().is_none());
+            let mut progress = terminal.progress(
+                "Upgrade",
+                unmanaged.clone().count() + usize::from(managed.is_some()),
+            );
+            if let Some(sources) = &managed {
+                files::inspect(&components, root, &home()?, checkouts, true)?;
+                progress.step("Verify and activate managed sources", || {
+                    if let Some(mut session) = sources.open(&components, false, true)? {
+                        session.upgrade(&components, verify, |component| {
+                            if let Some(asdf) = &mut asdf {
+                                asdf.install(root, &component.tools)?;
+                            }
+                            let checkout = checkouts.get(&component.name).map(PathBuf::as_path);
+                            run_commands(
+                                root,
+                                component,
+                                "upgrade",
+                                &component.upgrade,
+                                profile.as_deref(),
+                                checkout,
+                            )
+                        })?;
+                    }
+                    Ok(())
+                })?;
             }
+            for component in unmanaged {
+                progress.step(&component.name, || {
+                    if let Some(asdf) = &mut asdf {
+                        asdf.install(root, &component.tools)?;
+                    }
+                    run_commands(
+                        root,
+                        component,
+                        "upgrade",
+                        &component.upgrade,
+                        profile.as_deref(),
+                        None,
+                    )?;
+                    Ok(())
+                })?;
+            }
+            progress.finish();
+        }
+        Operation::Adopt => {
+            let sources = managed
+                .as_ref()
+                .context("select a component with a managed Git source")?;
+            files::inspect(&components, root, &home()?, checkouts, true)?;
+            let mut progress = terminal.progress("Adopt", 1);
+            progress.step("Check and adopt existing checkouts", || {
+                if let Some(session) = sources.open(&components, true, false)? {
+                    session.adopt(&components)?;
+                }
+                Ok(())
+            })?;
+            progress.finish();
         }
     }
     Ok(())
@@ -331,11 +494,15 @@ fn run_commands(
     label: &str,
     commands: &[CommandSpec],
     profile: Option<&str>,
+    checkout: Option<&Path>,
 ) -> Result<()> {
     for command in commands {
         let mut child = configured_command(root, command);
         if let Some(profile) = profile {
             child.env("DOTFILES_PROFILE", profile);
+        }
+        if let Some(checkout) = checkout {
+            child.env("KORNIK_SOURCE_CHECKOUT", checkout);
         }
         println!("{}: {label} {}", component.name, command.program);
         let status = child

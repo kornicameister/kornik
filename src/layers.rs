@@ -11,6 +11,7 @@ use serde::Deserialize;
 use crate::{
     config::{CommandSpec, Component, Directory, Link, Platform, Toolchain},
     profile::valid_name,
+    source::ComponentSource,
 };
 
 pub(crate) type ProfileLayers = BTreeMap<String, Layer>;
@@ -33,6 +34,9 @@ struct ComponentOverride {
     apply: Option<Vec<CommandSpec>>,
     upgrade: Option<Vec<CommandSpec>>,
     sources: Option<Vec<PathBuf>>,
+    source: Option<ComponentSource>,
+    checkout: Option<PathBuf>,
+    verify: Option<Vec<CommandSpec>>,
     directories: Option<Vec<Directory>>,
     links: Option<Vec<Link>>,
     link_children: Option<Vec<Link>>,
@@ -151,6 +155,17 @@ impl ComponentOverride {
         replace(&mut component.apply, self.apply);
         replace(&mut component.upgrade, self.upgrade);
         replace(&mut component.sources, self.sources);
+        if let Some(source) = self.source {
+            if !matches!(source, ComponentSource::Git { .. }) {
+                component.checkout = None;
+                component.verify.clear();
+            }
+            component.source = Some(source);
+        }
+        if self.checkout.is_some() {
+            component.checkout = self.checkout;
+        }
+        replace(&mut component.verify, self.verify);
         replace(&mut component.clean, self.clean);
         merge_entries(&mut component.directories, self.directories, |directory| {
             directory.path.clone()

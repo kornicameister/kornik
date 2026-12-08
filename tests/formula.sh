@@ -25,3 +25,33 @@ if bash "$generator" v0.1.0 "$root" > "$root/rejected.rb"; then
     exit 1
 fi
 [[ ! -s "$root/rejected.rb" ]]
+
+mv "$root/$intel.sha256" "$root/intel.invalid"
+if bash "$generator" v0.1.0 "$root" > "$root/rejected.rb"; then
+    echo 'A missing checksum must stop generation' >&2
+    exit 1
+fi
+[[ ! -s "$root/rejected.rb" ]]
+
+(cd "$root" && shasum -a 256 "$intel" > "$intel.sha256")
+printf 'extra entry\n' >> "$root/$intel.sha256"
+if bash "$generator" v0.1.0 "$root" > "$root/rejected.rb"; then
+    echo 'An ambiguous checksum manifest must stop generation' >&2
+    exit 1
+fi
+[[ ! -s "$root/rejected.rb" ]]
+
+(cd "$root" && shasum -a 256 "$intel" > "$intel.sha256")
+printf 'changed payload\n' >> "$root/$intel"
+if bash "$generator" v0.1.0 "$root" > "$root/rejected.rb"; then
+    echo 'A corrupted release asset must stop generation' >&2
+    exit 1
+fi
+[[ ! -s "$root/rejected.rb" ]]
+
+rm "$root/$intel"
+if bash "$generator" v0.1.0 "$root" > "$root/rejected.rb"; then
+    echo 'A missing release asset must stop generation' >&2
+    exit 1
+fi
+[[ ! -s "$root/rejected.rb" ]]

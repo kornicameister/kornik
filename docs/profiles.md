@@ -10,13 +10,13 @@ The last layer that defines a setting wins. Omitted fields inherit the earlier v
 
 | Component field | Merge behavior |
 | --- | --- |
-| `platform`, `requires_profile`, `sync_profile_registry` | Replace when specified. Use `platform = "any"` to remove a platform restriction. |
+| `platform`, `requires_profile`, `sync_profile_registry`, `source`, `checkout` | Replace when specified. Use `platform = "any"` to remove a platform restriction. |
 | `directories` | Merge by destination path. |
 | `links`, `link_children` | Merge by destination target. |
 | `tools` | Merge by tool name. |
-| `prepare`, `apply`, `upgrade`, `sources`, `clean` | Replace the whole list when specified. |
+| `prepare`, `apply`, `upgrade`, `verify`, `sources`, `clean` | Replace the whole list when specified. |
 
-Use an explicit empty list to clear an inherited collection. A later keyed entry replaces the earlier entry with the same key. Other entries keep their order and value.
+Switching a component from a Git URI to a local or HTTPS file clears its inherited Git checkout path and verification commands. Use an explicit empty list to clear an inherited collection. A later keyed entry replaces the earlier entry with the same key. Other entries keep their order and value.
 
 ## Example
 
@@ -54,3 +54,5 @@ Put private `[profiles...]` entries in an ignored `profiles/kornik.toml` under t
 With `[profile] kind = "dotfiles"`, Kornik looks for an ignored `profiles/profile-map.tsv` or falls back to `${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/profile-map.tsv`. Put a single absolute path to the private registry checkout in a file named `homebrew-registry` next to the map. Kornik reads `common/Brewfile` and `<name>/Brewfile` from the registry and applies the shared manifest first. Existing setups without the registry file can keep their local Brewfile layout. A missing selected manifest stops apply and upgrade.
 
 Set `sync_profile_registry = true` on the Homebrew component to include the registry when that component is synced. Sync fast-forwards a clean checkout and can fetch a selected Brewfile that is still missing locally. Sync leaves package installation and the last applied revision untouched. Upgrade applies packages using the current files in that checkout. Profile layers merge Kornik component settings and leave the executable Ruby inside the Brewfiles to Homebrew.
+
+See [managed Git sources](git-sources.md) for checkout overrides and how source-relative links are resolved.

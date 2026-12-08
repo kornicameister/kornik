@@ -8,7 +8,11 @@ assets="$2"
 
 checksum() {
     local asset="$1" digest manifest
-    manifest="$(awk -v asset="$asset" 'NR == 1 && NF == 2 && $2 == asset {print $1}' "$assets/$asset.sha256")"
+    if [[ ! -f "$assets/$asset" || ! -f "$assets/$asset.sha256" ]]; then
+        printf 'Missing release asset or checksum for %s\n' "$asset" >&2
+        return 1
+    fi
+    manifest="$(awk -v asset="$asset" 'NR == 1 && NF == 2 && $2 == asset {digest = $1} END {if (NR == 1) print digest}' "$assets/$asset.sha256")"
     digest="$(shasum -a 256 < "$assets/$asset" | cut -d ' ' -f 1)"
     if [[ ! "$manifest" =~ ^[0-9a-f]{64}$ || "$manifest" != "$digest" ]]; then
         printf 'Checksum verification failed for %s\n' "$asset" >&2

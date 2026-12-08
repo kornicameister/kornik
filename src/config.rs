@@ -7,7 +7,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-use crate::layers::ProfileLayers;
+use crate::{
+    git_sources::GitSource, layers::ProfileLayers, profile::valid_name, source::ComponentSource,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,6 +89,9 @@ pub(crate) struct Component {
     pub(crate) apply: Vec<CommandSpec>,
     pub(crate) upgrade: Vec<CommandSpec>,
     pub(crate) sources: Vec<PathBuf>,
+    pub(crate) source: Option<ComponentSource>,
+    pub(crate) checkout: Option<PathBuf>,
+    pub(crate) verify: Vec<CommandSpec>,
     pub(crate) directories: Vec<Directory>,
     pub(crate) links: Vec<Link>,
     pub(crate) link_children: Vec<Link>,
@@ -103,6 +108,24 @@ pub(crate) enum Platform {
 }
 
 impl Component {
+    pub(crate) fn git_source(&self) -> Option<&str> {
+        match self.source {
+            Some(ComponentSource::Git { .. }) => Some(&self.name),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn git_definition(&self) -> Option<GitSource> {
+        let Some(ComponentSource::Git { url, branch }) = &self.source else {
+            return None;
+        };
+        Some(GitSource {
+            url: url.clone(),
+            branch: branch.clone(),
+            checkout: self.checkout.clone(),
+        })
+    }
+
     pub(crate) fn supported(&self) -> bool {
         match self.platform {
             None | Some(Platform::Any) => true,
@@ -159,6 +182,39 @@ impl Configuration {
                 "duplicate component {}",
                 component.name
             );
+            match &component.source {
+                Some(ComponentSource::Git { .. }) => {
+                    let source = component.git_definition().context("missing Git source")?;
+                    ensure!(
+                        valid_name(&component.name),
+                        "invalid managed component name {}",
+                        component.name
+                    );
+                    source.validate(&component.name)?;
+                    ensure!(
+                        component.link_children.is_empty(),
+                        "use explicit links for Git component {}",
+                        component.name
+                    );
+                }
+                Some(ComponentSource::Https { .. }) => ensure!(
+                    component.link_children.is_empty()
+                        && component
+                            .links
+                            .iter()
+                            .all(|link| link.source == Path::new(".")),
+                    "HTTPS source in {} is a single file; link it with source = \".\"",
+                    component.name
+                ),
+                Some(ComponentSource::Local(_)) | None => {}
+            }
+            if component.git_source().is_none() {
+                ensure!(
+                    component.verify.is_empty() && component.checkout.is_none(),
+                    "verify and checkout require a Git source in {}",
+                    component.name
+                );
+            }
             for tool in &component.tools {
                 ensure!(
                     valid_argument(&tool.name) && valid_argument(&tool.version),
