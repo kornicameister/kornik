@@ -54,15 +54,7 @@ jobs:
           binary="$PWD/target/$TARGET/release/kornik"
           [[ "$(uname -m)" == "$ARCHITECTURE" ]]
           [[ "$(lipo -archs "$binary")" == "$ARCHITECTURE" ]]
-          bash tests/manager.sh "$binary"
-          bash tests/layers.sh "$binary"
-          bash tests/native_profile.sh "$binary"
-          bash tests/tools.sh "$binary"
-          bash tests/git_sources.sh "$binary"
-          bash tests/component_sources.sh "$binary"
-          bash tests/terminal.sh "$binary"
-          bash tests/bootstrap.sh "$PWD/install.sh" "$binary"
-          bash tests/formula.sh "$PWD/scripts/generate-formula.sh"
+          bash scripts/check-cli.sh "$binary"
       - name: Install and test the tap formula on the isolated macOS runner
         run: |
           bash tests/homebrew.sh "$PWD/scripts/generate-formula.sh" "$PWD/target/$TARGET/release/kornik"

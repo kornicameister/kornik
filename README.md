@@ -50,26 +50,14 @@ In an interactive terminal, Kornik uses color, icons, and a progress bar for cha
 Run a package component that provisions asdf before applying components that declare toolchain versions on a fresh machine. `upgrade` executes the configured refresh commands and applies the selected toolchain pins. Edit a pin to move that toolchain to another version.
 
 ## Develop
-
-From this repository, use the Rust version in [`.tool-versions`](.tool-versions):
-
-```sh
+```bash
 asdf plugin add rust https://github.com/code-lever/asdf-rust.git
 asdf install rust
-asdf exec cargo fmt --all --check
-asdf exec cargo clippy --workspace --locked --all-targets -- -D warnings
-asdf exec cargo build --release --locked
-bash tests/manager.sh "$PWD/target/release/kornik"
-bash tests/layers.sh "$PWD/target/release/kornik"
-bash tests/native_profile.sh "$PWD/target/release/kornik"
-bash tests/tools.sh "$PWD/target/release/kornik"
-bash tests/git_sources.sh "$PWD/target/release/kornik"
-bash tests/component_sources.sh "$PWD/target/release/kornik"
-bash tests/terminal.sh "$PWD/target/release/kornik"
-bash tests/bootstrap.sh "$PWD/install.sh" "$PWD/target/release/kornik"
-bash tests/formula.sh "$PWD/scripts/generate-formula.sh"
-bash tests/distribution.sh
 ```
+```bash
+bash scripts/verify.sh
+```
+The script runs `cargo fmt`, `clippy`, tests, and a release build, then executes isolated macOS fixtures. It requires Git, Ruby, and asdf to be installed.
 
 ## Release
 
